@@ -639,7 +639,14 @@ suite.define(() => {
       await replaceGatewayClient(page);
 
       await expect.poll(() => gateway.getSocketCount()).toBe(socketsBefore + 1);
-      await expectRequests(gateway, "environments.list", environmentsBefore + 1);
+      await expectRequests(gateway, "environments.list", environmentsBefore + 2);
+      const discovery = (await gateway.getRequests("environments.list")).slice(environmentsBefore);
+      expect(discovery.map(({ params }) => params)).toEqual(
+        expect.arrayContaining([
+          { projection: "profiles" },
+          expect.objectContaining({ includeProfiles: false }),
+        ]),
+      );
       await expect
         .poll(async () =>
           (await gateway.getRequests("worktrees.branches"))
