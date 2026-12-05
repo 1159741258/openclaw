@@ -3,6 +3,7 @@ import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { requireNodeSqlite } from "../infra/node-sqlite.js";
 import { resolveOpenClawAgentSqlitePath } from "./openclaw-agent-db.paths.js";
+import { tableHasColumn } from "./openclaw-state-db-schema-helpers.js";
 
 // Frozen from f69617aa3818d805889692918ee7f51bef666597 as the original schema-21 migration input.
 // Historical migration inputs must not inherit the current runtime's new column definitions.
@@ -67,6 +68,9 @@ export function restoreEmptyV21StorageForHistoricalFixture(database: DatabaseSyn
       ALTER TABLE session_nodes DROP COLUMN has_optional_references;
       ALTER TABLE session_members DROP COLUMN access;
     `);
+    if (tableHasColumn(database, "schema_meta", "min_reader")) {
+      database.exec("ALTER TABLE schema_meta DROP COLUMN min_reader");
+    }
     database.exec("DROP INDEX idx_agent_session_windows_conversation");
     database.exec(OPENCLAW_AGENT_SCHEMA_V21_SQL);
     database.exec("COMMIT");
