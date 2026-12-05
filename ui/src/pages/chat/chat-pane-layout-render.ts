@@ -215,7 +215,7 @@ export abstract class ChatPaneLayoutRender extends ChatPaneHeaderLayout {
         : undefined;
     const subagentStopInNotice =
       this.sessionPresentation === "desktop" &&
-      !this.onBackToSubagents &&
+      !this.subagentReader &&
       chatProps.disabledBanner?.presentation === "compact";
     const canShowNewMessages = this.sessionPresentation !== "desktop" || conversationVisible;
     const paneChatProps: ChatProps = merge(chatProps, {
@@ -281,7 +281,7 @@ export abstract class ChatPaneLayoutRender extends ChatPaneHeaderLayout {
       pluginToolIcons: this.toolIcons,
       presented: {
         owner: this.element,
-        isPresented: () => (this.active || Boolean(this.onBackToSubagents)) && this.presented,
+        isPresented: () => (this.active || Boolean(this.subagentReader)) && this.presented,
       },
       progressCardVisibility: panePresentation,
       transcriptVisible: slotPresentation("conversation"),
@@ -673,7 +673,7 @@ export abstract class ChatPaneLayoutRender extends ChatPaneHeaderLayout {
         };
       },
       presentationId: this.presentationId,
-      presentation: this.compact || this.onBackToSubagents ? undefined : this.sessionPresentation,
+      presentation: this.compact || this.subagentReader ? undefined : this.sessionPresentation,
       mobileHost,
       externalPanelsToggle,
       conversationTab: {
