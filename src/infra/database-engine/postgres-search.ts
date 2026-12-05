@@ -1,11 +1,17 @@
 import { sql, type RawBuilder } from "kysely";
 import type { PostgresSqlConnection } from "../sql-connection.js";
-import type { SearchSchema, StoreSearchCapabilities } from "./contract.js";
+import type {
+  PostgresTextSearchVersion,
+  SearchSchema,
+  StoreSearchCapabilities,
+} from "./contract.js";
 import { getPostgresPhysicalFacts } from "./physical-facts.js";
 import { getAdmittedPostgresSchema } from "./postgres-schema.js";
 import {
   assertPostgresSearchAdmitted,
   postgresSearchTokenSeparators,
+  foldPostgresSearchLiteral,
+  postgresSearchFoldExpression,
   rebuildPostgresSearch,
   searchConfig,
   pgSearchName,
@@ -15,16 +21,29 @@ import type { TextIndex, TextQuery } from "./text-contract.js";
 
 type SearchText = (text: RawBuilder<unknown> | string) => RawBuilder<unknown>;
 /** Query text parses through the same separator split as the stored vector. */
-function searchTextFor(version: 1 | 2 | undefined, index: TextIndex): SearchText {
+function searchTextFor(
+  version: PostgresTextSearchVersion | undefined,
+  index: TextIndex,
+): SearchText {
   // The transcript column uses C collation; extension indexes keep their native collation.
   const separators =
     index.table === "session_transcript_fts" && index.fields[0] === "text"
       ? sql`${postgresSearchTokenSeparators}::text COLLATE "C"`
       : postgresSearchTokenSeparators;
-  return version === 2
+  return version === 2 || version === 3
     ? (text) =>
         /* kysely-allow-raw: The constant class and bound text feed the native parser. */ sql`regexp_replace(${text}, ${separators}, ' ', 'g')`
     : (text) => sql`${text}`;
+}
+
+function foldQuery(query: TextQuery): TextQuery {
+  if (query.kind === "all" || query.kind === "any") {
+    return { ...query, clauses: query.clauses.map(foldQuery) };
+  }
+  if (query.kind === "term" || query.kind === "phrase") {
+    return { ...query, text: foldPostgresSearchLiteral(query.text) };
+  }
+  return query;
 }
 
 function tsquery(
@@ -91,7 +110,10 @@ export function bindPostgresSearch(
   const vectors = Object.fromEntries(
     Object.entries(schema.vector ?? {}).map(([name, index]) => [name, { ...index, store }]),
   );
-  const relation = (index: TextIndex, field = "openclaw_search") => {
+  const relation = (
+    index: TextIndex,
+    field = textSearchVersion === 3 ? "openclaw_search_folded" : "openclaw_search",
+  ) => {
     if (!db.isOpen || index.store !== store) {
       throw new Error("Text index is not admitted to this open store");
     }
@@ -99,11 +121,16 @@ export function bindPostgresSearch(
       `${index.alias ?? index.table}.${field}`,
     );
   };
+  const prepareQuery = (query: TextQuery) => (textSearchVersion === 3 ? foldQuery(query) : query);
+  const foldSource = (value: RawBuilder<unknown>) =>
+    textSearchVersion === 3
+      ? /* kysely-allow-raw: The sealed map and its fixed projection take only the bound source expression. */ sql`(SELECT ${sql.raw(postgresSearchFoldExpression)} FROM (VALUES (${value})) AS fold_input(value))`
+      : value;
   const requireQuery = (index: TextIndex, query?: TextQuery) => {
     if (!query) {
       throw new Error("PostgreSQL rank and snippet require the literal search query");
     }
-    return tsquery(query, config, searchTextFor(textSearchVersion, index));
+    return tsquery(prepareQuery(query), config, searchTextFor(textSearchVersion, index));
   };
   // In v2 punctuation has already been split: no compound tokens overlap and each
   // parser token can be fed back to the admitted dictionaries independently. Parse
@@ -131,7 +158,7 @@ export function bindPostgresSearch(
   ) => {
     const indexed = /* kysely-allow-raw: Native positional predicate. */ sql<boolean>`${vector} @@ ${tsquery(query, config, searchText)}`;
     if (
-      textSearchVersion !== 2 ||
+      (textSearchVersion !== 2 && textSearchVersion !== 3) ||
       (query.kind !== "all" && query.kind !== "any") ||
       !query.clauses.every((atom) => atom.kind === "phrase")
     ) {
@@ -149,7 +176,7 @@ export function bindPostgresSearch(
         -- The simple dictionary leaves short lowercase ASCII words and integers unchanged.
         -- Hex 20 is a space and cannot straddle two ASCII letter or digit encodings.
         replace(encode(convert_to(btrim(regexp_replace(${source} COLLATE "C", '[^a-z0-9]+', ' ', 'g')), 'UTF8'), 'hex'), '20', ':')
-      ELSE ${lexemeStream(source, searchText)} END`;
+      ELSE ${lexemeStream(source, (raw) => foldSource(searchText(raw)))} END`;
     // Compile the bounded query patterns independently of the row. Hex keeps
     // literal dictionary output distinct from a position boundary (:) or gap (?).
     const patterns = sql`ARRAY(SELECT ':' || nullif(btrim(${lexemeStream(sql`atom.text`, searchText)}, ':?'), '') ||
@@ -176,10 +203,11 @@ export function bindPostgresSearch(
     text,
     vectors,
     diagnostics: [],
-    rebuild: () => rebuildPostgresSearch(db, schema),
+    rebuild: () => rebuildPostgresSearch(db, schema, textSearchVersion),
     fullText: Object.keys(text).length
       ? {
-          match(index, query) {
+          match(index, rawQuery) {
+            const query = prepareQuery(rawQuery);
             const column = relation(index, query.kind === "contains" ? index.fields[0] : undefined);
             const searchText = searchTextFor(textSearchVersion, index);
             // Long intent prompts can exceed PostgreSQL's tsquery tree limit.
@@ -240,17 +268,17 @@ export function bindPostgresSearch(
               throw new Error(`Text index has no field ${field}`);
             }
             const words = Math.max(1, Math.min(48, Math.trunc(maxTokens)));
-            const mark = textSearchVersion === 2 ? "@" : "";
+            const mark = textSearchVersion === 2 || textSearchVersion === 3 ? "@" : "";
             const options = `StartSel='${mark}', StopSel='${mark}', MaxWords=${words}, MinWords=1, MaxFragments=1, FragmentDelimiter=' … '`;
             const chars = Math.max(1, Math.min(500, Math.trunc(maxChars)));
             const column = relation(index, field);
-            if (textSearchVersion !== 2) {
+            if (!mark) {
               return /* kysely-allow-raw: The native headline is bounded text from the admitted field. */ sql<string>`left(ts_headline(${sql.lit(config)}::regconfig, ${column}, ${requireQuery(index, query)}, ${options}), ${chars})`;
             }
             const lead = Math.min(32, Math.floor(chars / 4));
             const coverOptions = `StartSel='@', StopSel='@', MinWords=1, MaxWords=${words}, MaxFragments=0`;
             // One space per punctuation character keeps source offsets and reserves @ for marks.
-            const split = sql`regexp_replace(${column}, '[[:punct:]]', ' ', 'g')`;
+            const split = foldSource(sql`regexp_replace(${column}, '[[:punct:]]', ' ', 'g')`);
             const located = sql`(
               WITH input AS MATERIALIZED (SELECT ${split} AS normalized, ${requireQuery(index, query)} AS q),
               headline AS MATERIALIZED (SELECT normalized, q, ts_headline(${sql.lit(config)}::regconfig,
@@ -299,7 +327,7 @@ export function bindPostgresSearch(
             // token before parsing could itself create a match that the index never saw.
             const column = relation(index, index.fields[0]);
             const searchText = searchTextFor(textSearchVersion, index);
-            const lineVector = sql`to_tsvector(${sql.lit(config)}::regconfig, ${searchText(sql`line.body`)})`;
+            const lineVector = sql`to_tsvector(${sql.lit(config)}::regconfig, ${foldSource(searchText(sql`line.body`))})`;
             const native = nativeLocations.get(excerpt);
             const located =
               native?.index === index
@@ -319,7 +347,7 @@ export function bindPostgresSearch(
                   split_part(preceding, chr(10), -1) || snippet || tail, chr(10)
                 ) WITH ORDINALITY AS line(body, n)
                 CROSS JOIN LATERAL (SELECT ${lineVector} AS vector OFFSET 0) AS parsed_line
-                WHERE ${completePhraseMatch(sql`parsed_line.vector`, sql`line.body`, lineQuery, searchText)}
+                WHERE ${completePhraseMatch(sql`parsed_line.vector`, sql`line.body`, prepareQuery(lineQuery), searchText)}
                 ORDER BY line.n LIMIT ${maxLines})
               )::text FROM passage)`;
           },
