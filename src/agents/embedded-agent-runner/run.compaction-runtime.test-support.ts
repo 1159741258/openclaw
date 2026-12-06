@@ -418,6 +418,7 @@ async function createRecoveryFixture(state: OpenClawTestState, options: FixtureO
       replyOperation,
       beforeHook,
       afterHook,
+      hookRunner,
       onAgentEvent,
       updates,
       controller,
@@ -438,6 +439,7 @@ async function createRecoveryFixture(state: OpenClawTestState, options: FixtureO
       loadEntry: () => loadSessionEntry(target),
       getCommittedSuccessor: () => sessionPromptState.committedCompactionSuccessor,
       getSessionTarget: () => sessionPromptState.sessionTarget,
+      getSessionFile: () => sessionPromptState.sessionFile,
       replacement: {
         entryId: firstKeptEntryId,
         message: makeAgentUserMessage({ content: "Maintenance replacement", timestamp: 3 }),

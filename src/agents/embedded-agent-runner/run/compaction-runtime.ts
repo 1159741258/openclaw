@@ -262,6 +262,9 @@ async function executeRecoveryCompaction(
             if (backendParams.runtimeContext) {
               attachCompactionAccountingRecorder(backendParams.runtimeContext, {
                 operatorAuthority: readRunOperatorAuthority(runParams),
+                // Recovery emits the owning engine's plugin pair; the delegated runtime
+                // must not emit a second one when it reads this recorder.
+                hostOwnsCompactionLifecycle: input.contextEngine.info.ownsCompaction === true,
                 requestBudget: input.state.compactionRequestBudget,
                 requestFromEntryId,
                 pendingRequestState: "unresolved",

@@ -27,6 +27,7 @@ import {
 } from "../../model-serving-context.js";
 import { compactionEstimateLimit } from "../../sessions/context-token-pressure.js";
 import { classifyCompactionReason, isBenignCompactionSkipResult } from "../compact-reasons.js";
+import { runPostCompactionSideEffects } from "../compaction-hooks.js";
 import { runContextEngineMaintenance } from "../context-engine-maintenance.js";
 import { log } from "../logger.js";
 import {
@@ -47,6 +48,37 @@ function renderRecoverySideEffectCaution(
   return replayMetadata.hadPotentialSideEffects
     ? " Completed tool actions were not replayed; verify their effects before retrying."
     : "";
+}
+
+/**
+ * An owning engine's host owns plugin hooks and post-compaction refresh. The delegated
+ * runtime suppresses its own refresh once the recorder marks this host as the lifecycle
+ * owner, so the host must still publish the transcript update and memory sync here.
+ */
+async function runOwnedRecoverySideEffects(
+  input: EmbeddedRunCompactionRecoveryInput,
+  result: { ok: boolean; compacted: boolean },
+): Promise<void> {
+  if (
+    !result.ok ||
+    !result.compacted ||
+    input.contextEngine.info.ownsCompaction !== true ||
+    input.runParams.sessionPersistence === "detached"
+  ) {
+    return;
+  }
+  const activeSession = input.getActiveSession();
+  await runPostCompactionSideEffects({
+    config: input.runParams.config,
+    sessionKey: input.runParams.sessionKey,
+    sessionId: activeSession.id,
+    agentId: input.sessionAgentId,
+    memoryAudience: input.runInput?.hookContext.memoryAudience,
+    sandboxed: input.runInput?.hookContext.sandboxed,
+    sessionFile: activeSession.file,
+    assertActive: input.assertRecoveryActive,
+  });
+  input.assertRecoveryActive();
 }
 
 type EmbeddedRunOverflowRecoveryOutcome =
@@ -137,6 +169,7 @@ async function recoverRejectedEarlierHistory(
   }
   await input.runOwnsCompactionAfterHook("rejected history recovery", result, previousSessionId);
   input.assertRecoveryActive();
+  await runOwnedRecoverySideEffects(input, result);
   if (!result.ok || !result.compacted) {
     log.warn(
       `[rejected-history-recovery] compaction did not run for ${provider}/${model}: ${formatErrorMessage(result.reason ?? "nothing to compact")}`,
@@ -354,6 +387,7 @@ export async function recoverEmbeddedRunOverflow(
   }
   await input.runOwnsCompactionAfterHook("overflow recovery", result, previousSessionId);
   input.assertRecoveryActive();
+  await runOwnedRecoverySideEffects(input, result);
   if (result.compacted) {
     input.runParams.onAutoCompactionSucceeded?.(input.state.autoCompactionCount);
     input.assertRecoveryActive();
